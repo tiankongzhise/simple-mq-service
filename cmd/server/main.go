@@ -13,6 +13,7 @@ import (
 	"github.com/tiankongzhise/simple-mq-service/internal/auth"
 	"github.com/tiankongzhise/simple-mq-service/internal/config"
 	appdb "github.com/tiankongzhise/simple-mq-service/internal/db"
+	"github.com/tiankongzhise/simple-mq-service/internal/http/internalapi"
 	"github.com/tiankongzhise/simple-mq-service/internal/http/public"
 	"github.com/tiankongzhise/simple-mq-service/internal/queue"
 )
@@ -51,10 +52,16 @@ func main() {
 	authService := auth.NewService(database, cfg.InviteCode, cfg.SessionSecret)
 	queueService := queue.NewService(database)
 	publicHandler := public.NewServer(authService, queueService, cfg.CookieSecure).Routes()
+	internalHandler := internalapi.NewServer(authService, queueService).Routes()
 
 	publicServer := &http.Server{
 		Addr:              cfg.PublicAddr,
 		Handler:           publicHandler,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	internalServer := &http.Server{
+		Addr:              cfg.InternalAddr,
+		Handler:           internalHandler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -65,6 +72,13 @@ func main() {
 			stop()
 		}
 	}()
+	go func() {
+		logger.Info("internal server started", "addr", cfg.InternalAddr)
+		if err := internalServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("internal server failed", "error", err)
+			stop()
+		}
+	}()
 
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -72,5 +86,8 @@ func main() {
 
 	if err := publicServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("public server shutdown failed", "error", err)
+	}
+	if err := internalServer.Shutdown(shutdownCtx); err != nil {
+		logger.Error("internal server shutdown failed", "error", err)
 	}
 }
