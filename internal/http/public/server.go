@@ -201,10 +201,16 @@ func (s *Server) handleQueueNested(w http.ResponseWriter, r *http.Request, tenan
 		s.handleQueueRead(w, r, tenantID, name, false)
 	case len(segments) == 2 && segments[0] == "read" && segments[1] == "poll":
 		s.handleQueueRead(w, r, tenantID, name, true)
+	case len(segments) == 1 && segments[0] == "purge":
+		s.handleQueuePurge(w, r, tenantID, name)
+	case len(segments) == 1 && segments[0] == "metrics":
+		s.handleQueueMetrics(w, r, tenantID, name)
 	case len(segments) == 3 && segments[0] == "messages" && segments[2] == "delete":
 		s.handleQueueMessageAction(w, r, tenantID, name, segments[1], "delete")
 	case len(segments) == 3 && segments[0] == "messages" && segments[2] == "archive":
 		s.handleQueueMessageAction(w, r, tenantID, name, segments[1], "archive")
+	case len(segments) == 3 && segments[0] == "messages" && segments[2] == "visibility":
+		s.handleQueueMessageVisibility(w, r, tenantID, name, segments[1])
 	default:
 		respond.Error(w, http.StatusNotFound, "not_found", "接口不存在")
 	}
@@ -297,6 +303,57 @@ func (s *Server) handleQueueMessageAction(w http.ResponseWriter, r *http.Request
 		return
 	}
 	respond.JSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleQueueMessageVisibility(w http.ResponseWriter, r *http.Request, tenantID, name, messageIDRaw string) {
+	if r.Method != http.MethodPost {
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+		return
+	}
+	messageID, err := strconv.ParseInt(messageIDRaw, 10, 64)
+	if err != nil || messageID <= 0 {
+		respond.Error(w, http.StatusBadRequest, "invalid_request", "消息 ID 无效")
+		return
+	}
+	var input struct {
+		VisibilityTimeout int `json:"visibility_timeout"`
+	}
+	if err := readJSON(r, &input); err != nil {
+		respond.Error(w, http.StatusBadRequest, "invalid_json", "请求 JSON 无效")
+		return
+	}
+	message, err := s.queue.SetVisibilityTimeout(r.Context(), tenantID, name, messageID, input.VisibilityTimeout)
+	if err != nil {
+		respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+		return
+	}
+	respond.JSON(w, http.StatusOK, map[string]any{"message": message})
+}
+
+func (s *Server) handleQueuePurge(w http.ResponseWriter, r *http.Request, tenantID, name string) {
+	if r.Method != http.MethodPost {
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+		return
+	}
+	count, err := s.queue.PurgeQueue(r.Context(), tenantID, name)
+	if err != nil {
+		respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+		return
+	}
+	respond.JSON(w, http.StatusOK, map[string]any{"purged": count})
+}
+
+func (s *Server) handleQueueMetrics(w http.ResponseWriter, r *http.Request, tenantID, name string) {
+	if r.Method != http.MethodGet {
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+		return
+	}
+	metrics, err := s.queue.Metrics(r.Context(), tenantID, name)
+	if err != nil {
+		respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+		return
+	}
+	respond.JSON(w, http.StatusOK, map[string]any{"metrics": metrics})
 }
 
 func (s *Server) currentSession(w http.ResponseWriter, r *http.Request) (auth.Session, bool) {

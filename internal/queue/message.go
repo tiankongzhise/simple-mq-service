@@ -46,6 +46,16 @@ type Message struct {
 	Headers    json.RawMessage `json:"headers"`
 }
 
+type Metrics struct {
+	QueueName          string    `json:"queue_name"`
+	QueueLength        int64     `json:"queue_length"`
+	NewestMsgAgeSec    *int      `json:"newest_msg_age_sec"`
+	OldestMsgAgeSec    *int      `json:"oldest_msg_age_sec"`
+	TotalMessages      int64     `json:"total_messages"`
+	ScrapeTime         time.Time `json:"scrape_time"`
+	QueueVisibleLength int64     `json:"queue_visible_length"`
+}
+
 func (s *Service) SendMessage(ctx context.Context, tenantID, queueName string, input SendInput) (SendResult, error) {
 	queue, err := s.GetQueue(ctx, tenantID, queueName)
 	if err != nil {
@@ -171,6 +181,71 @@ func (s *Service) ArchiveMessage(ctx context.Context, tenantID, queueName string
 		return ErrMessageNotFound
 	}
 	return nil
+}
+
+func (s *Service) SetVisibilityTimeout(ctx context.Context, tenantID, queueName string, messageID int64, vt int) (Message, error) {
+	if vt <= 0 {
+		return Message{}, ErrInvalidVisibility
+	}
+	queue, err := s.GetQueue(ctx, tenantID, queueName)
+	if err != nil {
+		return Message{}, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT msg_id, read_ct, enqueued_at, vt, message::text, COALESCE(headers, '{}'::jsonb)::text
+		FROM pgmq.set_vt($1, $2, $3::integer)
+	`, queue.PGMQName, messageID, vt)
+	if err != nil {
+		return Message{}, err
+	}
+	defer rows.Close()
+
+	messages, err := scanMessages(rows)
+	if err != nil {
+		return Message{}, err
+	}
+	if len(messages) == 0 {
+		return Message{}, ErrMessageNotFound
+	}
+	return messages[0], nil
+}
+
+func (s *Service) PurgeQueue(ctx context.Context, tenantID, queueName string) (int64, error) {
+	queue, err := s.GetQueue(ctx, tenantID, queueName)
+	if err != nil {
+		return 0, err
+	}
+	var purged int64
+	if err := s.db.QueryRowContext(ctx, `SELECT pgmq.purge_queue($1)`, queue.PGMQName).Scan(&purged); err != nil {
+		return 0, err
+	}
+	return purged, nil
+}
+
+func (s *Service) Metrics(ctx context.Context, tenantID, queueName string) (Metrics, error) {
+	queue, err := s.GetQueue(ctx, tenantID, queueName)
+	if err != nil {
+		return Metrics{}, err
+	}
+
+	var metrics Metrics
+	err = s.db.QueryRowContext(ctx, `
+		SELECT queue_name, queue_length, newest_msg_age_sec, oldest_msg_age_sec, total_messages, scrape_time, queue_visible_length
+		FROM pgmq.metrics($1)
+	`, queue.PGMQName).Scan(
+		&metrics.QueueName,
+		&metrics.QueueLength,
+		&metrics.NewestMsgAgeSec,
+		&metrics.OldestMsgAgeSec,
+		&metrics.TotalMessages,
+		&metrics.ScrapeTime,
+		&metrics.QueueVisibleLength,
+	)
+	if err != nil {
+		return Metrics{}, err
+	}
+	metrics.QueueName = queue.Name
+	return metrics, nil
 }
 
 func validateSendInput(input SendInput) error {
