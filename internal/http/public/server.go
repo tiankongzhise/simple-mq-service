@@ -36,6 +36,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/me", s.handleMe)
 	mux.HandleFunc("/api/queues", s.handleQueues)
 	mux.HandleFunc("/api/queues/", s.handleQueueByName)
+	mux.HandleFunc("/api/topics", s.handleTopics)
+	mux.HandleFunc("/api/topics/", s.handleTopicByName)
 	return mux
 }
 
@@ -201,6 +203,10 @@ func (s *Server) handleQueueNested(w http.ResponseWriter, r *http.Request, tenan
 		s.handleQueueRead(w, r, tenantID, name, false)
 	case len(segments) == 2 && segments[0] == "read" && segments[1] == "poll":
 		s.handleQueueRead(w, r, tenantID, name, true)
+	case len(segments) == 2 && segments[0] == "read" && segments[1] == "grouped":
+		s.handleQueueGroupedRead(w, r, tenantID, name, false)
+	case len(segments) == 3 && segments[0] == "read" && segments[1] == "grouped" && segments[2] == "poll":
+		s.handleQueueGroupedRead(w, r, tenantID, name, true)
 	case len(segments) == 1 && segments[0] == "purge":
 		s.handleQueuePurge(w, r, tenantID, name)
 	case len(segments) == 1 && segments[0] == "metrics":
@@ -214,6 +220,155 @@ func (s *Server) handleQueueNested(w http.ResponseWriter, r *http.Request, tenan
 	default:
 		respond.Error(w, http.StatusNotFound, "not_found", "接口不存在")
 	}
+}
+
+func (s *Server) handleTopics(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.currentSession(w, r)
+	if !ok {
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		topics, err := s.queue.ListTopics(r.Context(), session.User.TenantID)
+		if err != nil {
+			respond.Error(w, http.StatusInternalServerError, "internal_error", "内部错误")
+			return
+		}
+		respond.JSON(w, http.StatusOK, map[string]any{"topics": topics})
+	case http.MethodPost:
+		var input queue.TopicInput
+		if err := readJSON(r, &input); err != nil {
+			respond.Error(w, http.StatusBadRequest, "invalid_json", "请求 JSON 无效")
+			return
+		}
+		topic, err := s.queue.CreateTopic(r.Context(), session.User.TenantID, input)
+		if err != nil {
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+			return
+		}
+		respond.JSON(w, http.StatusCreated, map[string]any{"topic": topic})
+	default:
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+	}
+}
+
+func (s *Server) handleTopicByName(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.currentSession(w, r)
+	if !ok {
+		return
+	}
+	segments := pathSegments(strings.TrimPrefix(r.URL.Path, "/api/topics/"))
+	if len(segments) == 0 {
+		respond.Error(w, http.StatusNotFound, "not_found", "接口不存在")
+		return
+	}
+	name := segments[0]
+	if len(segments) > 1 {
+		s.handleTopicNested(w, r, session.User.TenantID, name, segments[1:])
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		topic, err := s.queue.GetTopic(r.Context(), session.User.TenantID, name)
+		if err != nil {
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+			return
+		}
+		respond.JSON(w, http.StatusOK, map[string]any{"topic": topic})
+	case http.MethodPatch:
+		var input queue.TopicInput
+		if err := readJSON(r, &input); err != nil {
+			respond.Error(w, http.StatusBadRequest, "invalid_json", "请求 JSON 无效")
+			return
+		}
+		topic, err := s.queue.UpdateTopic(r.Context(), session.User.TenantID, name, input)
+		if err != nil {
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+			return
+		}
+		respond.JSON(w, http.StatusOK, map[string]any{"topic": topic})
+	case http.MethodDelete:
+		if err := s.queue.DeleteTopic(r.Context(), session.User.TenantID, name); err != nil {
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+			return
+		}
+		respond.JSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+	}
+}
+
+func (s *Server) handleTopicNested(w http.ResponseWriter, r *http.Request, tenantID, name string, segments []string) {
+	switch {
+	case len(segments) == 1 && segments[0] == "bindings":
+		s.handleTopicBindings(w, r, tenantID, name)
+	case len(segments) == 2 && segments[0] == "bindings":
+		s.handleTopicBindingByQueue(w, r, tenantID, name, segments[1])
+	case len(segments) == 1 && segments[0] == "messages":
+		s.handleTopicMessages(w, r, tenantID, name)
+	default:
+		respond.Error(w, http.StatusNotFound, "not_found", "接口不存在")
+	}
+}
+
+func (s *Server) handleTopicBindings(w http.ResponseWriter, r *http.Request, tenantID, name string) {
+	switch r.Method {
+	case http.MethodGet:
+		bindings, err := s.queue.ListTopicBindings(r.Context(), tenantID, name)
+		if err != nil {
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+			return
+		}
+		respond.JSON(w, http.StatusOK, map[string]any{"bindings": bindings})
+	case http.MethodPost:
+		var input struct {
+			QueueName string `json:"queue_name"`
+		}
+		if err := readJSON(r, &input); err != nil {
+			respond.Error(w, http.StatusBadRequest, "invalid_json", "请求 JSON 无效")
+			return
+		}
+		binding, err := s.queue.BindTopic(r.Context(), tenantID, name, input.QueueName)
+		if err != nil {
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+			return
+		}
+		respond.JSON(w, http.StatusCreated, map[string]any{"binding": binding})
+	default:
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+	}
+}
+
+func (s *Server) handleTopicBindingByQueue(w http.ResponseWriter, r *http.Request, tenantID, name, queueName string) {
+	if r.Method != http.MethodDelete {
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+		return
+	}
+	if err := s.queue.UnbindTopic(r.Context(), tenantID, name, queueName); err != nil {
+		respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+		return
+	}
+	respond.JSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleTopicMessages(w http.ResponseWriter, r *http.Request, tenantID, name string) {
+	if r.Method != http.MethodPost {
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+		return
+	}
+	var input queue.SendInput
+	if err := readJSON(r, &input); err != nil {
+		respond.Error(w, http.StatusBadRequest, "invalid_json", "请求 JSON 无效")
+		return
+	}
+	results, err := s.queue.SendTopic(r.Context(), tenantID, name, input)
+	if err != nil {
+		respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+		return
+	}
+	respond.JSON(w, http.StatusCreated, map[string]any{"messages": results})
 }
 
 func (s *Server) handleQueueMessages(w http.ResponseWriter, r *http.Request, tenantID, name string) {
@@ -270,6 +425,32 @@ func (s *Server) handleQueueRead(w http.ResponseWriter, r *http.Request, tenantI
 		messages, err = s.queue.ReadMessagesWithPoll(r.Context(), tenantID, name, input)
 	} else {
 		messages, err = s.queue.ReadMessages(r.Context(), tenantID, name, input)
+	}
+	if err != nil {
+		respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+		return
+	}
+	respond.JSON(w, http.StatusOK, map[string]any{"messages": messages})
+}
+
+func (s *Server) handleQueueGroupedRead(w http.ResponseWriter, r *http.Request, tenantID, name string, poll bool) {
+	if r.Method != http.MethodPost {
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+		return
+	}
+	var input queue.ReadInput
+	if err := readJSON(r, &input); err != nil {
+		respond.Error(w, http.StatusBadRequest, "invalid_json", "请求 JSON 无效")
+		return
+	}
+	var (
+		messages []queue.Message
+		err      error
+	)
+	if poll {
+		messages, err = s.queue.ReadGroupedMessagesWithPoll(r.Context(), tenantID, name, input)
+	} else {
+		messages, err = s.queue.ReadGroupedMessages(r.Context(), tenantID, name, input)
 	}
 	if err != nil {
 		respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))

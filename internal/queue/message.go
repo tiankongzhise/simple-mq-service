@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -20,6 +21,7 @@ type SendInput struct {
 	Body         json.RawMessage `json:"body"`
 	Headers      json.RawMessage `json:"headers,omitempty"`
 	DelaySeconds int             `json:"delay_seconds,omitempty"`
+	GroupID      string          `json:"group_id,omitempty"`
 }
 
 type SendResult struct {
@@ -68,7 +70,7 @@ func (s *Service) SendMessage(ctx context.Context, tenantID, queueName string, i
 	var msgID int64
 	err = s.db.QueryRowContext(ctx, `
 		SELECT * FROM pgmq.send($1, $2::jsonb, $3::jsonb, $4::integer)
-	`, queue.PGMQName, string(input.Body), normalizedHeaders(input.Headers), normalizedDelay(input.DelaySeconds)).Scan(&msgID)
+	`, queue.PGMQName, string(input.Body), headersWithGroup(input.Headers, input.GroupID), normalizedDelay(input.DelaySeconds)).Scan(&msgID)
 	if err != nil {
 		return SendResult{}, err
 	}
@@ -98,13 +100,118 @@ func (s *Service) SendBatch(ctx context.Context, tenantID, queueName string, inp
 		var msgID int64
 		err := tx.QueryRowContext(ctx, `
 			SELECT * FROM pgmq.send($1, $2::jsonb, $3::jsonb, $4::integer)
-		`, queue.PGMQName, string(message.Body), normalizedHeaders(message.Headers), normalizedDelay(message.DelaySeconds)).Scan(&msgID)
+		`, queue.PGMQName, string(message.Body), headersWithGroup(message.Headers, message.GroupID), normalizedDelay(message.DelaySeconds)).Scan(&msgID)
 		if err != nil {
 			return nil, err
 		}
 		results = append(results, SendResult{MessageID: msgID})
 	}
 
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (s *Service) ReadGroupedMessages(ctx context.Context, tenantID, queueName string, input ReadInput) ([]Message, error) {
+	queue, err := s.GetQueue(ctx, tenantID, queueName)
+	if err != nil {
+		return nil, err
+	}
+	input = normalizeReadInput(input)
+	if input.VisibilityTimeout <= 0 {
+		return nil, ErrInvalidVisibility
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT msg_id, read_ct, enqueued_at, vt, message::text, COALESCE(headers, '{}'::jsonb)::text
+		FROM pgmq.read_grouped($1, $2::integer, $3::integer)
+	`, queue.PGMQName, input.VisibilityTimeout, input.Qty)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+func (s *Service) ReadGroupedMessagesWithPoll(ctx context.Context, tenantID, queueName string, input ReadInput) ([]Message, error) {
+	queue, err := s.GetQueue(ctx, tenantID, queueName)
+	if err != nil {
+		return nil, err
+	}
+	input = normalizeReadInput(input)
+	if input.VisibilityTimeout <= 0 {
+		return nil, ErrInvalidVisibility
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT msg_id, read_ct, enqueued_at, vt, message::text, COALESCE(headers, '{}'::jsonb)::text
+		FROM pgmq.read_grouped_with_poll($1, $2::integer, $3::integer, $4::integer, $5::integer)
+	`, queue.PGMQName, input.VisibilityTimeout, input.Qty, input.MaxPollSeconds, input.PollIntervalMS)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+func (s *Service) SendTopic(ctx context.Context, tenantID, topicName string, input SendInput) ([]SendResult, error) {
+	topic, err := s.GetTopic(ctx, tenantID, topicName)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSendInput(input); err != nil {
+		return nil, err
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT q.name, q.pgmq_name
+		FROM topic_bindings tb
+		JOIN queues q ON q.id = tb.queue_id
+		WHERE tb.topic_id = $1
+		ORDER BY q.name
+	`, topic.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type target struct {
+		name     string
+		pgmqName string
+	}
+	targets := make([]target, 0)
+	for rows.Next() {
+		var item target
+		if err := rows.Scan(&item.name, &item.pgmqName); err != nil {
+			return nil, err
+		}
+		targets = append(targets, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(targets) == 0 {
+		return nil, ErrNoTopicBindings
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer rollback(tx)
+
+	results := make([]SendResult, 0, len(targets))
+	for _, target := range targets {
+		var msgID int64
+		err := tx.QueryRowContext(ctx, `
+			SELECT * FROM pgmq.send($1, $2::jsonb, $3::jsonb, $4::integer)
+		`, target.pgmqName, string(input.Body), headersWithGroup(input.Headers, input.GroupID), normalizedDelay(input.DelaySeconds)).Scan(&msgID)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, SendResult{MessageID: msgID})
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -263,6 +370,21 @@ func normalizedHeaders(headers json.RawMessage) string {
 		return "{}"
 	}
 	return string(headers)
+}
+
+func headersWithGroup(headers json.RawMessage, groupID string) string {
+	merged := map[string]any{}
+	if len(headers) > 0 {
+		_ = json.Unmarshal(headers, &merged)
+	}
+	if groupID != "" {
+		merged["x-pgmq-group"] = groupID
+	}
+	body, err := json.Marshal(merged)
+	if err != nil {
+		return fmt.Sprintf(`{"x-pgmq-group":%q}`, groupID)
+	}
+	return string(body)
 }
 
 func normalizedDelay(delay int) int {

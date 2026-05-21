@@ -22,6 +22,8 @@ func CheckPGMQ(ctx context.Context, database *sql.DB) error {
 		"send",
 		"read",
 		"read_with_poll",
+		"read_grouped",
+		"read_grouped_with_poll",
 		"delete",
 		"archive",
 		"purge_queue",
