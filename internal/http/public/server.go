@@ -3,21 +3,24 @@ package public
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/tiankongzhise/simple-mq-service/internal/auth"
 	"github.com/tiankongzhise/simple-mq-service/internal/http/respond"
+	"github.com/tiankongzhise/simple-mq-service/internal/queue"
 )
 
 const sessionCookieName = "simple_mq_session"
 
 type Server struct {
 	auth         *auth.Service
+	queue        *queue.Service
 	cookieSecure bool
 }
 
-func NewServer(authService *auth.Service, cookieSecure bool) *Server {
-	return &Server{auth: authService, cookieSecure: cookieSecure}
+func NewServer(authService *auth.Service, queueService *queue.Service, cookieSecure bool) *Server {
+	return &Server{auth: authService, queue: queueService, cookieSecure: cookieSecure}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -30,6 +33,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/login", s.handleLogin)
 	mux.HandleFunc("/api/logout", s.handleLogout)
 	mux.HandleFunc("/api/me", s.handleMe)
+	mux.HandleFunc("/api/queues", s.handleQueues)
+	mux.HandleFunc("/api/queues/", s.handleQueueByName)
 	return mux
 }
 
@@ -104,6 +109,80 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond.JSON(w, http.StatusOK, map[string]any{"user": session.User, "expires_at": session.ExpiresAt})
+}
+
+func (s *Server) handleQueues(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.currentSession(w, r)
+	if !ok {
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		queues, err := s.queue.ListQueues(r.Context(), session.User.TenantID)
+		if err != nil {
+			respond.Error(w, http.StatusInternalServerError, "internal_error", "内部错误")
+			return
+		}
+		respond.JSON(w, http.StatusOK, map[string]any{"queues": queues})
+	case http.MethodPost:
+		var input queue.QueueInput
+		if err := readJSON(r, &input); err != nil {
+			respond.Error(w, http.StatusBadRequest, "invalid_json", "请求 JSON 无效")
+			return
+		}
+		created, err := s.queue.CreateQueue(r.Context(), session.User.TenantID, input)
+		if err != nil {
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.Message(err))
+			return
+		}
+		respond.JSON(w, http.StatusCreated, map[string]any{"queue": created})
+	default:
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+	}
+}
+
+func (s *Server) handleQueueByName(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.currentSession(w, r)
+	if !ok {
+		return
+	}
+
+	name := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/queues/"), "/")
+	if name == "" || strings.Contains(name, "/") {
+		respond.Error(w, http.StatusNotFound, "not_found", "接口不存在")
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		found, err := s.queue.GetQueue(r.Context(), session.User.TenantID, name)
+		if err != nil {
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.Message(err))
+			return
+		}
+		respond.JSON(w, http.StatusOK, map[string]any{"queue": found})
+	case http.MethodPatch:
+		var input queue.QueueInput
+		if err := readJSON(r, &input); err != nil {
+			respond.Error(w, http.StatusBadRequest, "invalid_json", "请求 JSON 无效")
+			return
+		}
+		updated, err := s.queue.UpdateQueue(r.Context(), session.User.TenantID, name, input)
+		if err != nil {
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.Message(err))
+			return
+		}
+		respond.JSON(w, http.StatusOK, map[string]any{"queue": updated})
+	case http.MethodDelete:
+		if err := s.queue.DeleteQueue(r.Context(), session.User.TenantID, name); err != nil {
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.Message(err))
+			return
+		}
+		respond.JSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+	}
 }
 
 func (s *Server) currentSession(w http.ResponseWriter, r *http.Request) (auth.Session, bool) {

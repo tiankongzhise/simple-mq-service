@@ -14,6 +14,7 @@ import (
 	"github.com/tiankongzhise/simple-mq-service/internal/config"
 	appdb "github.com/tiankongzhise/simple-mq-service/internal/db"
 	"github.com/tiankongzhise/simple-mq-service/internal/http/public"
+	"github.com/tiankongzhise/simple-mq-service/internal/queue"
 )
 
 func main() {
@@ -48,7 +49,8 @@ func main() {
 	}
 
 	authService := auth.NewService(database, cfg.InviteCode, cfg.SessionSecret)
-	publicHandler := public.NewServer(authService, cfg.CookieSecure).Routes()
+	queueService := queue.NewService(database)
+	publicHandler := public.NewServer(authService, queueService, cfg.CookieSecure).Routes()
 
 	publicServer := &http.Server{
 		Addr:              cfg.PublicAddr,
