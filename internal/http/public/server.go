@@ -3,6 +3,7 @@ package public
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -133,7 +134,7 @@ func (s *Server) handleQueues(w http.ResponseWriter, r *http.Request) {
 		}
 		created, err := s.queue.CreateQueue(r.Context(), session.User.TenantID, input)
 		if err != nil {
-			respond.Error(w, queue.Status(err), queue.Code(err), queue.Message(err))
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
 			return
 		}
 		respond.JSON(w, http.StatusCreated, map[string]any{"queue": created})
@@ -148,9 +149,14 @@ func (s *Server) handleQueueByName(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	name := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/queues/"), "/")
-	if name == "" || strings.Contains(name, "/") {
+	segments := pathSegments(strings.TrimPrefix(r.URL.Path, "/api/queues/"))
+	if len(segments) == 0 {
 		respond.Error(w, http.StatusNotFound, "not_found", "接口不存在")
+		return
+	}
+	name := segments[0]
+	if len(segments) > 1 {
+		s.handleQueueNested(w, r, session.User.TenantID, name, segments[1:])
 		return
 	}
 
@@ -158,7 +164,7 @@ func (s *Server) handleQueueByName(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		found, err := s.queue.GetQueue(r.Context(), session.User.TenantID, name)
 		if err != nil {
-			respond.Error(w, queue.Status(err), queue.Code(err), queue.Message(err))
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
 			return
 		}
 		respond.JSON(w, http.StatusOK, map[string]any{"queue": found})
@@ -170,19 +176,127 @@ func (s *Server) handleQueueByName(w http.ResponseWriter, r *http.Request) {
 		}
 		updated, err := s.queue.UpdateQueue(r.Context(), session.User.TenantID, name, input)
 		if err != nil {
-			respond.Error(w, queue.Status(err), queue.Code(err), queue.Message(err))
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
 			return
 		}
 		respond.JSON(w, http.StatusOK, map[string]any{"queue": updated})
 	case http.MethodDelete:
 		if err := s.queue.DeleteQueue(r.Context(), session.User.TenantID, name); err != nil {
-			respond.Error(w, queue.Status(err), queue.Code(err), queue.Message(err))
+			respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
 			return
 		}
 		respond.JSON(w, http.StatusOK, map[string]any{"ok": true})
 	default:
 		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
 	}
+}
+
+func (s *Server) handleQueueNested(w http.ResponseWriter, r *http.Request, tenantID, name string, segments []string) {
+	switch {
+	case len(segments) == 1 && segments[0] == "messages":
+		s.handleQueueMessages(w, r, tenantID, name)
+	case len(segments) == 2 && segments[0] == "messages" && segments[1] == "batch":
+		s.handleQueueMessagesBatch(w, r, tenantID, name)
+	case len(segments) == 1 && segments[0] == "read":
+		s.handleQueueRead(w, r, tenantID, name, false)
+	case len(segments) == 2 && segments[0] == "read" && segments[1] == "poll":
+		s.handleQueueRead(w, r, tenantID, name, true)
+	case len(segments) == 3 && segments[0] == "messages" && segments[2] == "delete":
+		s.handleQueueMessageAction(w, r, tenantID, name, segments[1], "delete")
+	case len(segments) == 3 && segments[0] == "messages" && segments[2] == "archive":
+		s.handleQueueMessageAction(w, r, tenantID, name, segments[1], "archive")
+	default:
+		respond.Error(w, http.StatusNotFound, "not_found", "接口不存在")
+	}
+}
+
+func (s *Server) handleQueueMessages(w http.ResponseWriter, r *http.Request, tenantID, name string) {
+	if r.Method != http.MethodPost {
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+		return
+	}
+	var input queue.SendInput
+	if err := readJSON(r, &input); err != nil {
+		respond.Error(w, http.StatusBadRequest, "invalid_json", "请求 JSON 无效")
+		return
+	}
+	result, err := s.queue.SendMessage(r.Context(), tenantID, name, input)
+	if err != nil {
+		respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+		return
+	}
+	respond.JSON(w, http.StatusCreated, map[string]any{"message": result})
+}
+
+func (s *Server) handleQueueMessagesBatch(w http.ResponseWriter, r *http.Request, tenantID, name string) {
+	if r.Method != http.MethodPost {
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+		return
+	}
+	var input queue.BatchSendInput
+	if err := readJSON(r, &input); err != nil {
+		respond.Error(w, http.StatusBadRequest, "invalid_json", "请求 JSON 无效")
+		return
+	}
+	results, err := s.queue.SendBatch(r.Context(), tenantID, name, input)
+	if err != nil {
+		respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+		return
+	}
+	respond.JSON(w, http.StatusCreated, map[string]any{"messages": results})
+}
+
+func (s *Server) handleQueueRead(w http.ResponseWriter, r *http.Request, tenantID, name string, poll bool) {
+	if r.Method != http.MethodPost {
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+		return
+	}
+	var input queue.ReadInput
+	if err := readJSON(r, &input); err != nil {
+		respond.Error(w, http.StatusBadRequest, "invalid_json", "请求 JSON 无效")
+		return
+	}
+	var (
+		messages []queue.Message
+		err      error
+	)
+	if poll {
+		messages, err = s.queue.ReadMessagesWithPoll(r.Context(), tenantID, name, input)
+	} else {
+		messages, err = s.queue.ReadMessages(r.Context(), tenantID, name, input)
+	}
+	if err != nil {
+		respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+		return
+	}
+	respond.JSON(w, http.StatusOK, map[string]any{"messages": messages})
+}
+
+func (s *Server) handleQueueMessageAction(w http.ResponseWriter, r *http.Request, tenantID, name, messageIDRaw, action string) {
+	if r.Method != http.MethodPost {
+		respond.Error(w, http.StatusMethodNotAllowed, "method_not_allowed", "方法不允许")
+		return
+	}
+	messageID, err := strconv.ParseInt(messageIDRaw, 10, 64)
+	if err != nil || messageID <= 0 {
+		respond.Error(w, http.StatusBadRequest, "invalid_request", "消息 ID 无效")
+		return
+	}
+
+	switch action {
+	case "delete":
+		err = s.queue.DeleteMessage(r.Context(), tenantID, name, messageID)
+	case "archive":
+		err = s.queue.ArchiveMessage(r.Context(), tenantID, name, messageID)
+	default:
+		respond.Error(w, http.StatusNotFound, "not_found", "接口不存在")
+		return
+	}
+	if err != nil {
+		respond.Error(w, queue.Status(err), queue.Code(err), queue.PublicMessage(err))
+		return
+	}
+	respond.JSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) currentSession(w http.ResponseWriter, r *http.Request) (auth.Session, bool) {
@@ -244,4 +358,19 @@ func statusForAuthError(err error) int {
 	default:
 		return http.StatusInternalServerError
 	}
+}
+
+func pathSegments(path string) []string {
+	trimmed := strings.Trim(path, "/")
+	if trimmed == "" {
+		return nil
+	}
+	parts := strings.Split(trimmed, "/")
+	segments := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			segments = append(segments, part)
+		}
+	}
+	return segments
 }

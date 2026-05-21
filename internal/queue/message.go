@@ -1,0 +1,247 @@
+package queue
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+const (
+	defaultVisibilityTimeout = 30
+	defaultReadQty           = 1
+	defaultMaxPollSeconds    = 5
+	defaultPollIntervalMS    = 100
+	maxReadQty               = 100
+)
+
+type SendInput struct {
+	Body         json.RawMessage `json:"body"`
+	Headers      json.RawMessage `json:"headers,omitempty"`
+	DelaySeconds int             `json:"delay_seconds,omitempty"`
+}
+
+type SendResult struct {
+	MessageID int64 `json:"msg_id"`
+}
+
+type BatchSendInput struct {
+	Messages []SendInput `json:"messages"`
+}
+
+type ReadInput struct {
+	VisibilityTimeout int `json:"visibility_timeout,omitempty"`
+	Qty               int `json:"qty,omitempty"`
+	MaxPollSeconds    int `json:"max_poll_seconds,omitempty"`
+	PollIntervalMS    int `json:"poll_interval_ms,omitempty"`
+}
+
+type Message struct {
+	ID         int64           `json:"msg_id"`
+	ReadCount  int             `json:"read_count"`
+	EnqueuedAt time.Time       `json:"enqueued_at"`
+	VT         time.Time       `json:"vt"`
+	Body       json.RawMessage `json:"body"`
+	Headers    json.RawMessage `json:"headers"`
+}
+
+func (s *Service) SendMessage(ctx context.Context, tenantID, queueName string, input SendInput) (SendResult, error) {
+	queue, err := s.GetQueue(ctx, tenantID, queueName)
+	if err != nil {
+		return SendResult{}, err
+	}
+	if err := validateSendInput(input); err != nil {
+		return SendResult{}, err
+	}
+
+	var msgID int64
+	err = s.db.QueryRowContext(ctx, `
+		SELECT * FROM pgmq.send($1, $2::jsonb, $3::jsonb, $4::integer)
+	`, queue.PGMQName, string(input.Body), normalizedHeaders(input.Headers), normalizedDelay(input.DelaySeconds)).Scan(&msgID)
+	if err != nil {
+		return SendResult{}, err
+	}
+	return SendResult{MessageID: msgID}, nil
+}
+
+func (s *Service) SendBatch(ctx context.Context, tenantID, queueName string, input BatchSendInput) ([]SendResult, error) {
+	queue, err := s.GetQueue(ctx, tenantID, queueName)
+	if err != nil {
+		return nil, err
+	}
+	if len(input.Messages) == 0 {
+		return nil, ErrInvalidJSON
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer rollback(tx)
+
+	results := make([]SendResult, 0, len(input.Messages))
+	for _, message := range input.Messages {
+		if err := validateSendInput(message); err != nil {
+			return nil, err
+		}
+		var msgID int64
+		err := tx.QueryRowContext(ctx, `
+			SELECT * FROM pgmq.send($1, $2::jsonb, $3::jsonb, $4::integer)
+		`, queue.PGMQName, string(message.Body), normalizedHeaders(message.Headers), normalizedDelay(message.DelaySeconds)).Scan(&msgID)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, SendResult{MessageID: msgID})
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (s *Service) ReadMessages(ctx context.Context, tenantID, queueName string, input ReadInput) ([]Message, error) {
+	queue, err := s.GetQueue(ctx, tenantID, queueName)
+	if err != nil {
+		return nil, err
+	}
+	input = normalizeReadInput(input)
+	if input.VisibilityTimeout <= 0 {
+		return nil, ErrInvalidVisibility
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT msg_id, read_ct, enqueued_at, vt, message::text, COALESCE(headers, '{}'::jsonb)::text
+		FROM pgmq.read($1, $2::integer, $3::integer)
+	`, queue.PGMQName, input.VisibilityTimeout, input.Qty)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+func (s *Service) ReadMessagesWithPoll(ctx context.Context, tenantID, queueName string, input ReadInput) ([]Message, error) {
+	queue, err := s.GetQueue(ctx, tenantID, queueName)
+	if err != nil {
+		return nil, err
+	}
+	input = normalizeReadInput(input)
+	if input.VisibilityTimeout <= 0 {
+		return nil, ErrInvalidVisibility
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT msg_id, read_ct, enqueued_at, vt, message::text, COALESCE(headers, '{}'::jsonb)::text
+		FROM pgmq.read_with_poll($1, $2::integer, $3::integer, $4::integer, $5::integer)
+	`, queue.PGMQName, input.VisibilityTimeout, input.Qty, input.MaxPollSeconds, input.PollIntervalMS)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+func (s *Service) DeleteMessage(ctx context.Context, tenantID, queueName string, messageID int64) error {
+	queue, err := s.GetQueue(ctx, tenantID, queueName)
+	if err != nil {
+		return err
+	}
+	var deleted bool
+	if err := s.db.QueryRowContext(ctx, `SELECT pgmq.delete($1, $2)`, queue.PGMQName, messageID).Scan(&deleted); err != nil {
+		return err
+	}
+	if !deleted {
+		return ErrMessageNotFound
+	}
+	return nil
+}
+
+func (s *Service) ArchiveMessage(ctx context.Context, tenantID, queueName string, messageID int64) error {
+	queue, err := s.GetQueue(ctx, tenantID, queueName)
+	if err != nil {
+		return err
+	}
+	var archived bool
+	if err := s.db.QueryRowContext(ctx, `SELECT pgmq.archive($1, $2)`, queue.PGMQName, messageID).Scan(&archived); err != nil {
+		return err
+	}
+	if !archived {
+		return ErrMessageNotFound
+	}
+	return nil
+}
+
+func validateSendInput(input SendInput) error {
+	if len(input.Body) == 0 || !json.Valid(input.Body) {
+		return ErrInvalidJSON
+	}
+	if len(input.Headers) > 0 && !json.Valid(input.Headers) {
+		return ErrInvalidJSON
+	}
+	return nil
+}
+
+func normalizedHeaders(headers json.RawMessage) string {
+	if len(headers) == 0 {
+		return "{}"
+	}
+	return string(headers)
+}
+
+func normalizedDelay(delay int) int {
+	if delay < 0 {
+		return 0
+	}
+	return delay
+}
+
+func normalizeReadInput(input ReadInput) ReadInput {
+	if input.VisibilityTimeout == 0 {
+		input.VisibilityTimeout = defaultVisibilityTimeout
+	}
+	if input.Qty <= 0 {
+		input.Qty = defaultReadQty
+	}
+	if input.Qty > maxReadQty {
+		input.Qty = maxReadQty
+	}
+	if input.MaxPollSeconds <= 0 {
+		input.MaxPollSeconds = defaultMaxPollSeconds
+	}
+	if input.PollIntervalMS <= 0 {
+		input.PollIntervalMS = defaultPollIntervalMS
+	}
+	return input
+}
+
+func scanMessages(rows *sql.Rows) ([]Message, error) {
+	messages := make([]Message, 0)
+	for rows.Next() {
+		var message Message
+		var body string
+		var headers string
+		err := rows.Scan(
+			&message.ID,
+			&message.ReadCount,
+			&message.EnqueuedAt,
+			&message.VT,
+			&body,
+			&headers,
+		)
+		if err != nil {
+			return nil, err
+		}
+		message.Body = json.RawMessage(body)
+		message.Headers = json.RawMessage(headers)
+		messages = append(messages, message)
+	}
+	if err := rows.Err(); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return messages, nil
+		}
+		return nil, err
+	}
+	return messages, nil
+}

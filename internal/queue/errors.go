@@ -9,6 +9,7 @@ var (
 	ErrInvalidName       = errors.New("名称只能包含字母、数字、下划线和中划线，长度为 1 到 28")
 	ErrQueueNotFound     = errors.New("队列不存在")
 	ErrQueueExists       = errors.New("队列已存在")
+	ErrMessageNotFound   = errors.New("消息不存在")
 	ErrTopicNotFound     = errors.New("topic 不存在")
 	ErrTopicExists       = errors.New("topic 已存在")
 	ErrBindingExists     = errors.New("绑定关系已存在")
@@ -26,6 +27,8 @@ func Code(err error) string {
 		return "invalid_request"
 	case errors.Is(err, ErrQueueNotFound):
 		return "queue_not_found"
+	case errors.Is(err, ErrMessageNotFound):
+		return "message_not_found"
 	case errors.Is(err, ErrTopicNotFound):
 		return "topic_not_found"
 	case errors.Is(err, ErrQueueExists):
@@ -46,6 +49,7 @@ func Code(err error) string {
 func Status(err error) int {
 	switch {
 	case errors.Is(err, ErrQueueNotFound),
+		errors.Is(err, ErrMessageNotFound),
 		errors.Is(err, ErrTopicNotFound),
 		errors.Is(err, ErrBindingNotFound):
 		return http.StatusNotFound
@@ -63,11 +67,12 @@ func Status(err error) int {
 	}
 }
 
-func Message(err error) string {
+func PublicMessage(err error) string {
 	switch {
 	case errors.Is(err, ErrInvalidName),
 		errors.Is(err, ErrQueueNotFound),
 		errors.Is(err, ErrQueueExists),
+		errors.Is(err, ErrMessageNotFound),
 		errors.Is(err, ErrTopicNotFound),
 		errors.Is(err, ErrTopicExists),
 		errors.Is(err, ErrBindingExists),
